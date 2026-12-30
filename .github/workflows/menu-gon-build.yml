@@ -33,7 +33,9 @@ jobs:
         shell: bash
         run: |
           cp .github/menu-gon/arke-0.15.2-menu-gon.patch "$RUNNER_TEMP/menu-gon.patch"
+          git fetch --depth=1 https://github.com/Koimsurai/Arke.git tag v0.15.2
           git checkout v0.15.2
+          git rev-parse v0.15.2^{commit}
           git apply "$RUNNER_TEMP/menu-gon.patch"
           git diff --stat
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
