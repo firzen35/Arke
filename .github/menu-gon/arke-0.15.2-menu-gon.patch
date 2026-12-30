@@ -21,7 +21,7 @@ index 1ffca4c..534b2e5 100644
              inline_len: 0,
              loading_rows: 1,
 diff --git a/crates/app/src/explorer/menu/build.rs b/crates/app/src/explorer/menu/build.rs
-index 595adfb..6ad9775 100644
+index 595adfb..88f0110 100644
 --- a/crates/app/src/explorer/menu/build.rs
 +++ b/crates/app/src/explorer/menu/build.rs
 @@ -339,7 +339,8 @@ impl Explorer {
@@ -59,6 +59,21 @@ index 595adfb..6ad9775 100644
          menu.timeline.made = asked;
          menu.mark("Arke's rows built");
          // Shift held, as File Explorer: the Windows menu includes commands registered to show
+@@ -392,10 +403,10 @@ impl Explorer {
+     /// pinned commands' sources: every menu of a folder or a file goes through here, the ones
+     /// outside the file list too (`side.rs`).
+     pub(super) fn add_windows_menu(&self, menu: &mut ContextMenu, cx: &mut Context<Self>) {
+-        menu.shell_slot = menu
+-            .entries
+-            .iter()
+-            .position(|e| matches!(e, MenuEntry::Submenu { shell: true, .. }));
++        menu.shell_slot = menu.entries.iter().position(|e| {
++            matches!(e, MenuEntry::Submenu { shell: true, .. })
++                || matches!(e, MenuEntry::Item(i) if i.verb.as_deref().is_some_and(|v| v.starts_with("classic:")))
++        });
+         let settings = &SettingsStore::global(cx).read(cx).settings;
+         let plan = crate::menu_layout::plan(
+             &settings.menu_layout,
 @@ -432,17 +443,27 @@ impl Explorer {
          // place until they are read. With Shift held it is always so, as File Explorer shows its
          // whole menu at once (#885).
@@ -96,14 +111,15 @@ index 595adfb..6ad9775 100644
              menu.expand(rows, tip);
          }
          if menu.shell_slot.is_some() && (expand || self.services.shell.shell_menu_prefetch()) {
-@@ -1609,6 +1630,88 @@ fn without_programs(mut entries: Vec<MenuEntry>) -> Vec<MenuEntry> {
+@@ -1609,6 +1630,124 @@ fn without_programs(mut entries: Vec<MenuEntry>) -> Vec<MenuEntry> {
      hide_entries(entries, &[])
  }
  
-+/// Classic trimmed menu (local patch): keeps only the Windows-like rows of a folder, file or
-+/// empty-space menu, in the classic order, with Cut/Copy/Delete/Rename as plain rows instead
-+/// of the icon row. The "More options" submenu stays as the slot the allowlisted Windows rows
-+/// expand into (`windows_menu::ContextMenu::inline_rows`).
++/// Classic trimmed menu (local patch): only the Windows-like rows of a folder, file or
++/// empty-space menu, in File Explorer's order with its separators, Cut/Copy/Delete/Rename as
++/// plain rows instead of the icon row. A Windows row's place is held by a greyed placeholder
++/// (`verb` = "classic:<key>") until the Windows menu is read; `windows_menu` swaps each
++/// placeholder for the row Windows offered, or drops it when there is none.
 +fn classic_menu(entries: Vec<MenuEntry>, targets: &[(PathBuf, bool)]) -> Vec<MenuEntry> {
 +    use MenuCommand as C;
 +    // Flatten the icon row into plain rows so they can be picked like the rest.
@@ -126,11 +142,17 @@ index 595adfb..6ad9775 100644
 +        })?;
 +        Some(pool.remove(at))
 +    }
-+    fn take_shell(pool: &mut Vec<MenuEntry>) -> Option<MenuEntry> {
-+        let at = pool
-+            .iter()
-+            .position(|e| matches!(e, MenuEntry::Submenu { shell: true, .. }))?;
-+        Some(pool.remove(at))
++    // Whether Windows rows can come at all (the "More options" submenu is there to read).
++    let has_shell = pool
++        .iter()
++        .any(|e| matches!(e, MenuEntry::Submenu { shell: true, .. }));
++    fn shell_row(has_shell: bool, key: &str, label: &str) -> Option<MenuEntry> {
++        has_shell.then(|| {
++            MenuEntry::Item(MenuItem {
++                verb: Some(format!("classic:{key}")),
++                ..text_row(label.to_owned().into(), None, MenuCommand::MoreOptions, false)
++            })
++        })
 +    }
 +    let mut out: Vec<MenuEntry> = Vec::new();
 +    let mut push = |out: &mut Vec<MenuEntry>, entry: Option<MenuEntry>| {
@@ -139,45 +161,74 @@ index 595adfb..6ad9775 100644
 +        }
 +    };
 +    if targets.is_empty() {
-+        // Empty space: Refresh, New folder, New text document, Paste, Copy path, Copy name
-+        // and Give access to (Windows rows), New, Properties.
++        // Empty space, as File Explorer: View, Sort by, Group by, Refresh / Paste, Undo /
++        // Give access to / New / Properties. Paste and Undo stay, greyed, with nothing to do.
++        let view = take_submenu(&mut pool, "view");
++        // "Sort by" shares View's settings key and follows it in the pool.
++        let mut sort = take_submenu(&mut pool, "view");
++        // "Group by" lives inside "Sort by"; Explorer has it as its own row under it.
++        let group_label = t!("menu.group_by").into_owned();
++        let group = match &mut sort {
++            Some(MenuEntry::Submenu { children, .. }) => {
++                let at = children.iter().position(|e| {
++                    matches!(e, MenuEntry::Submenu { label, shell: false, .. } if label.as_ref() == group_label.as_str())
++                });
++                at.map(|at| {
++                    let group = children.remove(at);
++                    if at > 0 && matches!(children[at - 1], MenuEntry::Separator) {
++                        children.remove(at - 1);
++                    }
++                    group
++                })
++            }
++            _ => None,
++        };
++        push(&mut out, view);
++        push(&mut out, sort);
++        push(&mut out, group);
 +        push(&mut out, take_cmd(&mut pool, C::Refresh));
-+        out.push(item(
-+            lab("new_folder", t!("menu.new_folder")),
-+            KEYED,
-+            C::NewFolder,
-+        ));
-+        out.push(item(
-+            lab("new_text", t!("menu.new_text_file")),
-+            None,
-+            C::NewTextFile,
-+        ));
-+        // Paste only while the clipboard holds files (a greyed row is left out).
-+        if let Some(paste) = take_cmd(&mut pool, C::Paste)
-+            && matches!(&paste, MenuEntry::Item(i) if i.enabled)
-+        {
-+            out.push(paste);
-+        }
-+        push(&mut out, take_cmd(&mut pool, C::CopyPath));
++        out.push(MenuEntry::Separator);
++        push(&mut out, take_cmd(&mut pool, C::Paste));
++        push(&mut out, take_cmd(&mut pool, C::Undo));
++        out.push(MenuEntry::Separator);
++        push(&mut out, shell_row(has_shell, "give_access", "Give access to"));
++        out.push(MenuEntry::Separator);
 +        push(&mut out, take_submenu(&mut pool, "new"));
-+        push(&mut out, take_shell(&mut pool));
++        out.push(MenuEntry::Separator);
 +        push(&mut out, take_cmd(&mut pool, C::Properties));
 +        return out;
 +    }
 +    let all_folders = targets.iter().all(|(_, is_dir)| *is_dir);
 +    push(&mut out, take_cmd(&mut pool, C::Open));
 +    if all_folders {
++        // Folder: Open, Open in new tab, Scan, WinRAR / Send to / Cut, Copy /
++        // Create shortcut, Delete, Rename / Properties.
 +        push(&mut out, take_cmd(&mut pool, C::OpenInNewTab));
++        push(&mut out, shell_row(has_shell, "scan", "Scan with Microsoft Defender..."));
++        push(&mut out, shell_row(has_shell, "winrar", "WinRAR"));
++        out.push(MenuEntry::Separator);
++        push(&mut out, shell_row(has_shell, "send_to", "Send to"));
 +    } else {
++        // File: Open, WinRAR, Scan, Open with / Send to (and Print, when Windows offers it) /
++        // Cut, Copy / Create shortcut, Delete, Rename / Properties.
++        push(&mut out, shell_row(has_shell, "winrar", "WinRAR"));
++        push(&mut out, shell_row(has_shell, "scan", "Scan with Microsoft Defender..."));
 +        push(&mut out, take_submenu(&mut pool, "open_with"));
++        out.push(MenuEntry::Separator);
++        push(&mut out, shell_row(has_shell, "send_to", "Send to"));
++        push(&mut out, shell_row(has_shell, "print", "Print"));
 +    }
-+    // The allowlisted Windows rows expand here: Scan, WinRAR, Send to, Create shortcut
-+    // (and Print for a file).
-+    push(&mut out, take_shell(&mut pool));
++    out.push(MenuEntry::Separator);
 +    push(&mut out, take_cmd(&mut pool, C::Cut));
 +    push(&mut out, take_cmd(&mut pool, C::Copy));
++    out.push(MenuEntry::Separator);
++    push(
++        &mut out,
++        shell_row(has_shell, "create_shortcut", "Create shortcut"),
++    );
 +    push(&mut out, take_cmd(&mut pool, C::Delete));
 +    push(&mut out, take_cmd(&mut pool, C::Rename));
++    out.push(MenuEntry::Separator);
 +    push(&mut out, take_cmd(&mut pool, C::Properties));
 +    out
 +}
@@ -186,59 +237,91 @@ index 595adfb..6ad9775 100644
  /// nothing left goes as well), then tidies separators (none at the ends, no repeats).
  pub(super) fn hide_entries(entries: Vec<MenuEntry>, hidden: &[String]) -> Vec<MenuEntry> {
 diff --git a/crates/app/src/explorer/menu/windows_menu.rs b/crates/app/src/explorer/menu/windows_menu.rs
-index 8a572df..e073e33 100644
+index 8a572df..37b5e3e 100644
 --- a/crates/app/src/explorer/menu/windows_menu.rs
 +++ b/crates/app/src/explorer/menu/windows_menu.rs
-@@ -25,6 +25,40 @@ use crate::menu_entries::command_def;
+@@ -25,6 +25,47 @@ use crate::menu_entries::command_def;
  use crate::settings::SettingsStore;
  use crate::shell::{MenuHandler, ShellMenu, ShellMenuEntry};
  
-+/// Classic trimmed menu (local patch): where a Windows row belongs in the trimmed menu, or
-+/// `None` when it is left out. Matched by label (access-key marks and ellipses ignored) or by
-+/// the canonical verb where Windows gives one.
-+fn classic_rank(entry: &MenuEntry, kind: &str) -> Option<usize> {
++/// Classic trimmed menu (local patch): which placeholder a Windows row fills, or `None` when
++/// it is left out. Matched by label (access-key marks and ellipses ignored) or by the
++/// canonical verb where Windows gives one.
++fn classic_key(entry: &MenuEntry, kind: &str) -> Option<&'static str> {
 +    let (label, verb) = match entry {
 +        MenuEntry::Item(item) => (item.label.as_ref(), item.verb.as_deref()),
 +        MenuEntry::Submenu { label, .. } => (label.as_ref(), None),
 +        MenuEntry::Actions(_) | MenuEntry::Separator => return None,
 +    };
++    if verb.is_some_and(|v| v.starts_with("classic:")) {
++        return None;
++    }
 +    let label = label.replace('&', "").to_lowercase();
 +    let label = label.trim().trim_end_matches('.').trim();
 +    let verb = verb.unwrap_or_default().to_lowercase();
 +    if kind == "background" {
-+        return match label {
-+            "give access to" => Some(0),
-+            "copy name" => Some(1),
-+            _ => None,
-+        };
++        return (label == "give access to").then_some("give_access");
 +    }
 +    if label.contains("microsoft defender") {
-+        Some(0)
++        Some("scan")
 +    } else if label == "winrar" {
-+        Some(1)
++        Some("winrar")
 +    } else if label == "send to" {
-+        Some(2)
++        Some("send_to")
 +    } else if label == "create shortcut" || verb == "link" {
-+        Some(3)
++        Some("create_shortcut")
 +    } else if kind == "file" && (label == "print" || verb == "print") {
-+        Some(4)
++        Some("print")
 +    } else {
 +        None
++    }
++}
++
++/// Whether `entry` is a classic placeholder, and for which Windows row.
++fn classic_placeholder(entry: &MenuEntry) -> Option<&str> {
++    match entry {
++        MenuEntry::Item(item) => item.verb.as_deref()?.strip_prefix("classic:"),
++        _ => None,
 +    }
 +}
 +
  impl ContextMenu {
      /// Of the pinned commands `keys`, the ones drawn ahead (`coming`) turned out not to be
      /// offered: their rows are greyed from the next [`Self::sync_pinned`] on, and a click waiting
-@@ -275,6 +309,24 @@ impl ContextMenu {
+@@ -229,6 +270,11 @@ impl ContextMenu {
+         self.loading_rows = rows.max(1);
+         self.pin_tip = tip;
+         self.pin_flash = tip;
++        if self.classic {
++            // The placeholders already hold each Windows row's place.
++            self.refresh_inline();
++            return;
++        }
+         // The one row of the submenu stands for the whole block until the block is built.
+         self.entries[slot] = placeholder(String::new());
+         self.inline_len = 1;
+@@ -248,6 +294,16 @@ impl ContextMenu {
+ 
+     /// While expanded: how many rows of the main menu the items take, separators aside.
+     pub(super) fn inline_count(&self) -> usize {
++        if self.classic {
++            return self
++                .entries
++                .iter()
++                .filter(|e| {
++                    classic_placeholder(e).is_some()
++                        || classic_key(e, self.target_kind()).is_some()
++                })
++                .count();
++        }
+         let Some(slot) = self.shell_slot else {
+             return 0;
+         };
+@@ -275,6 +331,20 @@ impl ContextMenu {
                  .collect();
          }
          let mut rows: Vec<MenuEntry> = Vec::new();
-+        // Classic trimmed menu (local patch): only the allowlisted Windows rows, in the
-+        // classic order, whatever else Windows offered.
-+        if self.classic {
-+            let mut kept: Vec<(usize, MenuEntry)> = Vec::new();
-+            for (ix, entry) in self.source.iter().enumerate() {
++        for (ix, entry) in self.source.iter().enumerate() {
 +                if self.drawn_as_pin(ix, entry) || self.hides_item(ix, entry) || is_no_others(entry)
 +                {
 +                    continue;
@@ -255,3 +338,196 @@ index 8a572df..e073e33 100644
          for (ix, entry) in self.source.iter().enumerate() {
              // That there are no others is for who opened "More options" (#2538).
              if self.drawn_as_pin(ix, entry) || self.hides_item(ix, entry) || is_no_others(entry) {
+@@ -300,7 +370,8 @@ impl ContextMenu {
+     /// the line below them, or the menu's end, comes right after it, so it isn't drawn.
+     pub(super) fn is_idle_line(&self, ix: usize) -> bool {
+         let is_line = |entry: &MenuEntry| matches!(entry, MenuEntry::Separator);
+-        self.expanded
++        !self.classic
++            && self.expanded
+             && self.inline_len == 0
+             && self.shell_slot == Some(ix + 1)
+             && self.entries.get(ix).is_some_and(is_line)
+@@ -310,10 +381,135 @@ impl ContextMenu {
+     /// While expanded: makes the block of the items in the main menu follow `source` (they came
+     /// in, a submenu filled, a pin changed). Open submenus and the highlight stay on their rows
+     /// (by name), and the rows below move with the block.
++    /// Classic trimmed menu (local patch): each placeholder takes the Windows row read for
++    /// it, in place; one Windows didn't offer goes, and the separators are tidied. While the
++    /// Windows menu is still being read the placeholders stay, greyed, holding their places.
++    fn refresh_classic(&mut self) {
++        let kind = self.target_kind();
++        // Nothing read yet (the request may not even be asked for): keep the placeholders.
++        let loading = self.source.is_empty();
++        let mut offered: Vec<(&'static str, MenuEntry)> = Vec::new();
++        if !loading {
++            for (ix, entry) in self.source.iter().enumerate() {
++                if self.drawn_as_pin(ix, entry) || self.hides_item(ix, entry) || is_no_others(entry)
++                {
++                    continue;
++                }
++                if let Some(key) = classic_key(entry, kind)
++                    && !offered.iter().any(|(k, _)| *k == key.as_str())
++                {
++                    offered.push((key, entry.clone()));
++                }
++            }
++        }
++        // Two rows of a menu never share an access key: the Windows rows give up the ones
++        // Arke's rows (and earlier Windows rows) have.
++        let mut taken: Vec<char> = self
++            .entries
++            .iter()
++            .filter(|e| classic_placeholder(e).is_none() && classic_key(e, kind).is_none())
++            .filter_map(access_key)
++            .collect();
++        let name = |e: &MenuEntry| match e {
++            MenuEntry::Item(i) => i.label.to_string(),
++            MenuEntry::Submenu { label, .. } => label.to_string(),
++            MenuEntry::Actions(_) | MenuEntry::Separator => String::new(),
++        };
++        let before: Vec<String> = self.entries.iter().map(name).collect();
++        let lit = self.highlighted.and_then(|ix| before.get(ix)).cloned();
++        let opened = self.open.first().and_then(|ix| before.get(*ix)).cloned();
++        let pinned = self.pinned_keys.clone();
++        let mut out: Vec<MenuEntry> = Vec::with_capacity(self.entries.len());
++        for entry in std::mem::take(&mut self.entries) {
++            let key = classic_placeholder(&entry)
++                .map(str::to_owned)
++                .or_else(|| classic_key(&entry, kind).map(str::to_owned));
++            let Some(key) = key else {
++                out.push(entry);
++                continue;
++            };
++            if loading && classic_placeholder(&entry).is_some() {
++                out.push(entry);
++                continue;
++            }
++            // A row the user pinned stays where the layout put it.
++            if classic_placeholder(&entry).is_none()
++                && entry_pin(&entry).is_some_and(|pin| pinned.iter().any(|k| k == pin))
++            {
++                out.push(entry);
++                continue;
++            }
++            let Some((_, mut row)) = offered.iter().find(|(k, _)| *k == key.as_str()).cloned() else {
++                continue;
++            };
++            if access_key(&row).is_some_and(|k| taken.contains(&k)) {
++                match &mut row {
++                    MenuEntry::Item(item) => item.access = None,
++                    MenuEntry::Submenu { access, .. } => *access = None,
++                    MenuEntry::Actions(_) | MenuEntry::Separator => {}
++                }
++            } else if let Some(k) = access_key(&row) {
++                taken.push(k);
++            }
++            out.push(row);
++        }
++        // No separator at either end, and no two in a row.
++        let mut entries: Vec<MenuEntry> = Vec::with_capacity(out.len());
++        for entry in out {
++            if matches!(entry, MenuEntry::Separator)
++                && entries
++                    .last()
++                    .is_none_or(|e| matches!(e, MenuEntry::Separator))
++            {
++                continue;
++            }
++            entries.push(entry);
++        }
++        if matches!(entries.last(), Some(MenuEntry::Separator)) {
++            entries.pop();
++        }
++        let after: Vec<String> = entries.iter().map(name).collect();
++        if let Some(from) = (0..after.len().max(before.len()))
++            .find(|&ix| before.get(ix) != after.get(ix))
++        {
++            self.note_moved(0, from);
++        }
++        self.shell_slot = Some(
++            entries
++                .iter()
++                .position(|e| {
++                    classic_placeholder(e).is_some() || classic_key(e, kind).is_some()
++                })
++                .unwrap_or(entries.len()),
++        );
++        self.inline_len = entries
++            .iter()
++            .filter(|e| classic_placeholder(e).is_some() || classic_key(e, kind).is_some())
++            .count();
++        self.entries = entries;
++        // An open submenu and the highlight stay on their rows, by name.
++        if let Some(opened) = opened {
++            match after.iter().position(|n| *n == opened) {
++                Some(at) => self.open[0] = at,
++                None => {
++                    self.open.clear();
++                    self.highlighted = None;
++                    return;
++                }
++            }
++        } else if let Some(lit) = lit {
++            self.highlighted = after.iter().position(|n| *n == lit);
++        }
++    }
++
+     pub(super) fn refresh_inline(&mut self) {
+         if !self.expanded {
+             return;
+         }
++        if self.classic {
++            self.refresh_classic();
++            return;
++        }
+         let Some(slot) = self.shell_slot else {
+             return;
+         };
+@@ -386,12 +582,16 @@ impl ContextMenu {
+ 
+     /// Where the row named `label` of the items is in the main menu (expanded).
+     pub(super) fn inline_position(&self, label: &str) -> Option<usize> {
+-        let slot = self.shell_slot?;
++        let (slot, len) = if self.classic {
++            (0, self.entries.len())
++        } else {
++            (self.shell_slot?, self.inline_len)
++        };
+         self.entries
+             .iter()
+             .enumerate()
+             .skip(slot)
+-            .take(self.inline_len)
++            .take(len)
+             .find_map(|(ix, e)| match e {
+                 MenuEntry::Item(i) if &*i.label == label => Some(ix),
+                 MenuEntry::Submenu { label: l, .. } if &**l == label => Some(ix),
+@@ -402,12 +602,16 @@ impl ContextMenu {
+     /// The row of the items whose pin flashes the first time: the first one that can be pinned
+     /// and isn't yet.
+     pub(super) fn flash_row(&self, pinned: &[String]) -> Option<usize> {
+-        let slot = self.shell_slot?;
++        let (slot, len) = if self.classic {
++            (0, self.entries.len())
++        } else {
++            (self.shell_slot?, self.inline_len)
++        };
+         self.entries
+             .iter()
+             .enumerate()
+             .skip(slot)
+-            .take(self.inline_len)
++            .take(len)
+             .find_map(|(ix, e)| {
+                 entry_pin(e)
+                     .filter(|key| !pinned.iter().any(|k| k.as_str() == *key))
+@@ -711,7 +915,7 @@ impl Explorer {
+                         if !s.menu_pinned.contains(&key) {
+                             s.menu_pinned.push(key);
+                         }
+-                    } else if let Some(at) = s.menu_pinned.iter().position(|k| *k == key) {
++                    } else if let Some(at) = s.menu_pinned.iter().position(|k| *k == key.as_str()) {
+                         added = false;
+                         s.menu_pinned.remove(at);
+                         s.forget_pin(&key);
