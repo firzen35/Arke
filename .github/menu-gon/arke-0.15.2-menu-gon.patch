@@ -237,7 +237,7 @@ index 595adfb..88f0110 100644
  /// nothing left goes as well), then tidies separators (none at the ends, no repeats).
  pub(super) fn hide_entries(entries: Vec<MenuEntry>, hidden: &[String]) -> Vec<MenuEntry> {
 diff --git a/crates/app/src/explorer/menu/windows_menu.rs b/crates/app/src/explorer/menu/windows_menu.rs
-index 8a572df..37b5e3e 100644
+index 8a572df..c882213 100644
 --- a/crates/app/src/explorer/menu/windows_menu.rs
 +++ b/crates/app/src/explorer/menu/windows_menu.rs
 @@ -25,6 +25,47 @@ use crate::menu_entries::command_def;
@@ -317,28 +317,7 @@ index 8a572df..37b5e3e 100644
          let Some(slot) = self.shell_slot else {
              return 0;
          };
-@@ -275,6 +331,20 @@ impl ContextMenu {
-                 .collect();
-         }
-         let mut rows: Vec<MenuEntry> = Vec::new();
-+        for (ix, entry) in self.source.iter().enumerate() {
-+                if self.drawn_as_pin(ix, entry) || self.hides_item(ix, entry) || is_no_others(entry)
-+                {
-+                    continue;
-+                }
-+                if let Some(rank) = classic_rank(entry, self.target_kind())
-+                    && !kept.iter().any(|(r, _)| *r == rank)
-+                {
-+                    kept.push((rank, entry.clone()));
-+                }
-+            }
-+            kept.sort_by_key(|(rank, _)| *rank);
-+            return kept.into_iter().map(|(_, entry)| entry).collect();
-+        }
-         for (ix, entry) in self.source.iter().enumerate() {
-             // That there are no others is for who opened "More options" (#2538).
-             if self.drawn_as_pin(ix, entry) || self.hides_item(ix, entry) || is_no_others(entry) {
-@@ -300,7 +370,8 @@ impl ContextMenu {
+@@ -300,13 +356,135 @@ impl ContextMenu {
      /// the line below them, or the menu's end, comes right after it, so it isn't drawn.
      pub(super) fn is_idle_line(&self, ix: usize) -> bool {
          let is_line = |entry: &MenuEntry| matches!(entry, MenuEntry::Separator);
@@ -348,10 +327,9 @@ index 8a572df..37b5e3e 100644
              && self.inline_len == 0
              && self.shell_slot == Some(ix + 1)
              && self.entries.get(ix).is_some_and(is_line)
-@@ -310,10 +381,135 @@ impl ContextMenu {
-     /// While expanded: makes the block of the items in the main menu follow `source` (they came
-     /// in, a submenu filled, a pin changed). Open submenus and the highlight stay on their rows
-     /// (by name), and the rows below move with the block.
+             && self.entries.get(ix + 1).is_none_or(is_line)
+     }
+ 
 +    /// Classic trimmed menu (local patch): each placeholder takes the Windows row read for
 +    /// it, in place; one Windows didn't offer goes, and the separators are tidied. While the
 +    /// Windows menu is still being read the placeholders stay, greyed, holding their places.
@@ -367,7 +345,7 @@ index 8a572df..37b5e3e 100644
 +                    continue;
 +                }
 +                if let Some(key) = classic_key(entry, kind)
-+                    && !offered.iter().any(|(k, _)| *k == key.as_str())
++                    && !offered.iter().any(|(k, _)| *k == key)
 +                {
 +                    offered.push((key, entry.clone()));
 +                }
@@ -473,7 +451,10 @@ index 8a572df..37b5e3e 100644
 +        }
 +    }
 +
-     pub(super) fn refresh_inline(&mut self) {
+     /// While expanded: makes the block of the items in the main menu follow `source` (they came
+     /// in, a submenu filled, a pin changed). Open submenus and the highlight stay on their rows
+     /// (by name), and the rows below move with the block.
+@@ -314,6 +492,10 @@ impl ContextMenu {
          if !self.expanded {
              return;
          }
@@ -484,7 +465,7 @@ index 8a572df..37b5e3e 100644
          let Some(slot) = self.shell_slot else {
              return;
          };
-@@ -386,12 +582,16 @@ impl ContextMenu {
+@@ -386,12 +568,16 @@ impl ContextMenu {
  
      /// Where the row named `label` of the items is in the main menu (expanded).
      pub(super) fn inline_position(&self, label: &str) -> Option<usize> {
@@ -503,7 +484,7 @@ index 8a572df..37b5e3e 100644
              .find_map(|(ix, e)| match e {
                  MenuEntry::Item(i) if &*i.label == label => Some(ix),
                  MenuEntry::Submenu { label: l, .. } if &**l == label => Some(ix),
-@@ -402,12 +602,16 @@ impl ContextMenu {
+@@ -402,12 +588,16 @@ impl ContextMenu {
      /// The row of the items whose pin flashes the first time: the first one that can be pinned
      /// and isn't yet.
      pub(super) fn flash_row(&self, pinned: &[String]) -> Option<usize> {
@@ -522,12 +503,3 @@ index 8a572df..37b5e3e 100644
              .find_map(|(ix, e)| {
                  entry_pin(e)
                      .filter(|key| !pinned.iter().any(|k| k.as_str() == *key))
-@@ -711,7 +915,7 @@ impl Explorer {
-                         if !s.menu_pinned.contains(&key) {
-                             s.menu_pinned.push(key);
-                         }
--                    } else if let Some(at) = s.menu_pinned.iter().position(|k| *k == key) {
-+                    } else if let Some(at) = s.menu_pinned.iter().position(|k| *k == key.as_str()) {
-                         added = false;
-                         s.menu_pinned.remove(at);
-                         s.forget_pin(&key);
