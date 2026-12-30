@@ -1,0 +1,70 @@
+name: menu-gon-build
+
+# Personal menu patch build (fork only): checks out the exact v0.15.2 tag,
+# applies the personal context-menu patch carried on this branch, builds
+# arke.exe for Windows and publishes it as a prerelease asset so it can be
+# downloaded directly.
+on:
+  push:
+    branches: [menu-gon-0.15.2]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: menu-gon-build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: build arke.exe (menu gon)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: "true"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: apply menu patch on v0.15.2
+        shell: bash
+        run: |
+          cp .github/menu-gon/arke-0.15.2-menu-gon.patch "$RUNNER_TEMP/menu-gon.patch"
+          git checkout v0.15.2
+          git apply "$RUNNER_TEMP/menu-gon.patch"
+          git diff --stat
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: menu-gon-thin
+          workspaces: ". -> target/dist"
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      - name: build arke.exe
+        env:
+          CARGO_TARGET_DIR: target/dist
+          CARGO_PROFILE_RELEASE_LTO: thin
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+        run: cargo build --locked --release -p arke-app --bin arke
+      - name: package
+        shell: bash
+        run: |
+          mkdir -p out
+          cp target/dist/release/arke.exe out/arke.exe
+          cd out
+          sha256sum arke.exe > arke.exe.sha256
+          ls -l
+          cat arke.exe.sha256
+      - name: publish prerelease
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="menu-gon-v0.15.2-${{ github.run_number }}"
+          gh release create "$tag" out/arke.exe out/arke.exe.sha256 \
+            --repo "${{ github.repository }}" \
+            --target "${{ github.sha }}" \
+            --prerelease \
+            --title "Arke 0.15.2 menu gon build ${{ github.run_number }}" \
+            --notes "Personal context-menu patch build based on Arke v0.15.2. Not an official Arke release."
